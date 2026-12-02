@@ -84,8 +84,9 @@ jobs:
         set -euo pipefail
         gh pr view "$PR" --repo "$REPO" --json number,title,headRefName,baseRefName,mergedAt,mergeCommit,url,state > pr.json
         jq -r '"\(.state) merged=\(.mergedAt // "no") base=\(.baseRefName) head=\(.headRefName)"' pr.json
-        # The changed paths, paginated: `gh pr view --json files` stops at 100.
-        gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' > files.txt
+        # The changed paths, paginated: `gh pr view --json files` stops at 100. A rename counts with
+        # its old path too, so moving code into docs/ is not documentation-only.
+        gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)' > files.txt
         echo "$(wc -l < files.txt) changed files"
 
     - name: Resolve items and create Testing tasks

@@ -129,7 +129,8 @@ jobs:
         # Pull requests whose every changed file is documentation (paginated; the list can pass 100).
         : > docs-prs.txt
         for n in $(jq -r '.number' prs.jsonl | sort -un); do
-          gh api "repos/$REPO/pulls/$n/files" --paginate --jq '.[].filename' > pr-files.txt
+          # A rename counts with its old path too, so moving code into docs/ is not documentation-only.
+          gh api "repos/$REPO/pulls/$n/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)' > pr-files.txt
           if [ -s pr-files.txt ] && ! grep -viqE '^docs/|\.(adoc|md)$' pr-files.txt; then echo "$n" >> docs-prs.txt; fi
         done
         echo "$(wc -l < docs-prs.txt) of them change only documentation"
