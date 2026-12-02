@@ -125,7 +125,10 @@ jobs:
                 url=r.get("nextPage") or ""
                 if url and "api-version=" not in url: url+="&api-version=7.1-preview.4"
             return texts
-        def linked(i): return any(pr["url"] in t for t in comment_texts(i))
+        def linked(i):
+            # the pull request's own URL, not one that merely starts with it (/pull/20 is not /pull/207)
+            own=re.compile(re.escape(pr["url"])+r"(?!\d)")
+            return any(own.search(t) for t in comment_texts(i))
         sha=(pr.get("mergeCommit") or {}).get("oid","")[:10]
         def is_doc(path):
             path=path.lower(); return path.startswith("docs/") or path.endswith((".adoc",".md"))
