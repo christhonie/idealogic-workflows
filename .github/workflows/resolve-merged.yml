@@ -9,6 +9,12 @@ name: '🧾 Resolve Merged'
 # work merges pull requests long before that, so the merge is linked on the task in a comment and
 # its state is left alone.
 #
+# A pull request that changes only documentation does not deliver a Story or Bug either: a design
+# is often published to a repository's docs a step ahead of the code that implements it, and the
+# publish names the story it designs. So when every changed file is documentation (under `docs/`,
+# or ending `.adoc` or `.md`), a Story or Bug it names gets a comment linking the merge, keeps its
+# state and gets no Testing tasks. Tasks are unaffected: a documentation Task is delivered by one.
+#
 # This is the resolver of the software factory's pull-request lifecycle route (R4). It is a
 # deterministic script, not a model: parsing ids and copying bullets into Tasks is a rule. It runs
 # as the factory's dispatcher principal through a federated credential — no secret in GitHub.
@@ -78,6 +84,10 @@ jobs:
         set -euo pipefail
         gh pr view "$PR" --repo "$REPO" --json number,title,headRefName,baseRefName,mergedAt,mergeCommit,url,state > pr.json
         jq -r '"\(.state) merged=\(.mergedAt // "no") base=\(.baseRefName) head=\(.headRefName)"' pr.json
+        # The changed paths, paginated: `gh pr view --json files` stops at 100. A rename counts with
+        # its old path too, so moving code into docs/ is not documentation-only.
+        gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)' > files.txt
+        echo "$(wc -l < files.txt) changed files"
 
     - name: Resolve items and create Testing tasks
       env:
@@ -107,7 +117,24 @@ jobs:
             req=urllib.request.Request(url,data=(json.dumps(body).encode() if body is not None else None),method=method,headers={**H,"Content-Type":ct})
             with urllib.request.urlopen(req,timeout=60) as r: return json.load(r)
         def patch(i,ops): return api("PATCH",f"{ORG}/{P}/_apis/wit/workitems/{i}?api-version=7.1",ops,"application/json-patch+json")
+        def comment_texts(i):
+            # every page: an earlier link on an older comment must still be found, or a replay repeats it
+            url=f"{ORG}/{P}/_apis/wit/workItems/{i}/comments?$top=200&api-version=7.1-preview.4"; texts=[]
+            while url:
+                r=api("GET",url); texts+=[c.get("text") or "" for c in r.get("comments",[])]
+                url=r.get("nextPage") or ""
+                if url and "api-version=" not in url: url+="&api-version=7.1-preview.4"
+            return texts
+        def linked(i):
+            # the pull request's own URL, not one that merely starts with it (/pull/20 is not /pull/207)
+            own=re.compile(re.escape(pr["url"])+r"(?!\d)")
+            return any(own.search(t) for t in comment_texts(i))
         sha=(pr.get("mergeCommit") or {}).get("oid","")[:10]
+        def is_doc(path):
+            path=path.lower(); return path.startswith("docs/") or path.endswith((".adoc",".md"))
+        files=[l.strip() for l in open("files.txt") if l.strip()]
+        docs_only=bool(files) and all(is_doc(x) for x in files)
+        if docs_only: out(f"documentation only ({len(files)} files): a Story or Bug it names is linked, not resolved")
         link=f'<a href="{pr["url"]}">{os.environ["REPO"]}#{pr["number"]}</a>'
         def _inline(t):
             # inline Markdown is formatting, not text: **bold**, *italic*, `code`. Code spans are
@@ -171,11 +198,17 @@ jobs:
             if typ=="Task" and f.get("Microsoft.VSTS.Common.Activity")=="Design":
                 # The design a Feature still owes. A person closes it; a merge only records itself.
                 if state in ("Closed","Removed"): out(f"#{i} Design task already {state}; left as it is"); continue
-                cs=api("GET",f"{ORG}/{P}/_apis/wit/workItems/{i}/comments?$top=200&api-version=7.1-preview.4").get("comments",[])
-                if any(pr["url"] in (c.get("text") or "") for c in cs):
+                if linked(i):
                     out(f"#{i} Design task: state left at {state}; this pull request is already linked"); continue
                 patch(i,[{"op":"add","path":"/fields/System.History","value":f"<div>Merged into develop: {link} (merge {sha}). A merge does not close a Design task: state left at {state} by the factory resolver (<a href=\"{os.environ['RUN_URL']}\">run</a>).</div>"}])
                 out(f"#{i} Design task: state left at {state}; pull request linked in a comment")
+                continue
+            if docs_only and typ in ("User Story","Bug"):
+                # A design or documentation change ahead of the code: record the merge, nothing else.
+                if linked(i):
+                    out(f"#{i} {typ}: documentation only; state left at {state}; this pull request is already linked"); continue
+                patch(i,[{"op":"add","path":"/fields/System.History","value":f"<div>Merged into develop: {link} (merge {sha}). It changes only documentation, which does not deliver a {typ}: state left at {state} and no Testing tasks created by the factory resolver (<a href=\"{os.environ['RUN_URL']}\">run</a>).</div>"}])
+                out(f"#{i} {typ}: documentation only; state left at {state}; pull request linked in a comment")
                 continue
             target="Closed" if typ=="Task" else "Resolved"
             if state in ("Resolved","Closed","Removed"): out(f"#{i} {typ} already {state}; state untouched")
