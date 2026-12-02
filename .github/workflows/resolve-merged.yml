@@ -117,6 +117,15 @@ jobs:
             req=urllib.request.Request(url,data=(json.dumps(body).encode() if body is not None else None),method=method,headers={**H,"Content-Type":ct})
             with urllib.request.urlopen(req,timeout=60) as r: return json.load(r)
         def patch(i,ops): return api("PATCH",f"{ORG}/{P}/_apis/wit/workitems/{i}?api-version=7.1",ops,"application/json-patch+json")
+        def comment_texts(i):
+            # every page: an earlier link on an older comment must still be found, or a replay repeats it
+            url=f"{ORG}/{P}/_apis/wit/workItems/{i}/comments?$top=200&api-version=7.1-preview.4"; texts=[]
+            while url:
+                r=api("GET",url); texts+=[c.get("text") or "" for c in r.get("comments",[])]
+                url=r.get("nextPage") or ""
+                if url and "api-version=" not in url: url+="&api-version=7.1-preview.4"
+            return texts
+        def linked(i): return any(pr["url"] in t for t in comment_texts(i))
         sha=(pr.get("mergeCommit") or {}).get("oid","")[:10]
         def is_doc(path):
             path=path.lower(); return path.startswith("docs/") or path.endswith((".adoc",".md"))
@@ -186,16 +195,14 @@ jobs:
             if typ=="Task" and f.get("Microsoft.VSTS.Common.Activity")=="Design":
                 # The design a Feature still owes. A person closes it; a merge only records itself.
                 if state in ("Closed","Removed"): out(f"#{i} Design task already {state}; left as it is"); continue
-                cs=api("GET",f"{ORG}/{P}/_apis/wit/workItems/{i}/comments?$top=200&api-version=7.1-preview.4").get("comments",[])
-                if any(pr["url"] in (c.get("text") or "") for c in cs):
+                if linked(i):
                     out(f"#{i} Design task: state left at {state}; this pull request is already linked"); continue
                 patch(i,[{"op":"add","path":"/fields/System.History","value":f"<div>Merged into develop: {link} (merge {sha}). A merge does not close a Design task: state left at {state} by the factory resolver (<a href=\"{os.environ['RUN_URL']}\">run</a>).</div>"}])
                 out(f"#{i} Design task: state left at {state}; pull request linked in a comment")
                 continue
             if docs_only and typ in ("User Story","Bug"):
                 # A design or documentation change ahead of the code: record the merge, nothing else.
-                cs=api("GET",f"{ORG}/{P}/_apis/wit/workItems/{i}/comments?$top=200&api-version=7.1-preview.4").get("comments",[])
-                if any(pr["url"] in (c.get("text") or "") for c in cs):
+                if linked(i):
                     out(f"#{i} {typ}: documentation only; state left at {state}; this pull request is already linked"); continue
                 patch(i,[{"op":"add","path":"/fields/System.History","value":f"<div>Merged into develop: {link} (merge {sha}). It changes only documentation, which does not deliver a {typ}: state left at {state} and no Testing tasks created by the factory resolver (<a href=\"{os.environ['RUN_URL']}\">run</a>).</div>"}])
                 out(f"#{i} {typ}: documentation only; state left at {state}; pull request linked in a comment")
