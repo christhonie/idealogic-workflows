@@ -9,7 +9,8 @@ name: '✅ Merge Eligibility'
 # The rule (design journal 2026-10/sdlc-agent-orchestration, 2026-10-22, decision 2):
 #   open, not a draft, mergeable, no `hold`, every requested reviewer has submitted, no review is
 #   CHANGES_REQUESTED, every review thread is resolved or last answered by the PR author, and every
-#   check other than this workflow's own is green (success, neutral or skipped).
+#   check other than this workflow's own is green (success, neutral or skipped). Checks named by
+#   the `ignored-checks` input are left out: they inform, they never block.
 #
 # Callers invoke it on review, thread, PR and CI-completion events. The evaluation is idempotent:
 # the label only changes when the verdict differs from the label's presence, so the `labeled` /
@@ -22,6 +23,16 @@ on:
         description: Pull request number to evaluate
         required: true
         type: number
+      ignored-checks:
+        description: >-
+          A regular expression (jq `test`) for check and status names that never block a merge, so
+          they are left out of the green-checks condition. Defaults to Snyk's status: it never
+          blocks a merge in EMS, and on a free-tier quota it errors on every pull request once the
+          month's tests are used up, which would hold back every `ready-to-merge` label. An empty
+          string ignores nothing.
+        required: false
+        type: string
+        default: '^security/snyk'
 
 jobs:
   evaluate:
@@ -48,6 +59,7 @@ jobs:
         # This job's own check-run name, as seen from the PR: callers prefix it with their job name
         # ("merge-eligibility / ✅ Evaluate merge eligibility"), so it is matched by suffix.
         SELF: '✅ Evaluate merge eligibility'
+        IGNORED: ${{ inputs.ignored-checks }}
       run: |
         set -euo pipefail
         OWNER="${REPO%/*}"; NAME="${REPO#*/}"
@@ -65,13 +77,14 @@ jobs:
               commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{
                 __typename ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}
             }}}')
-        verdict=$(jq -c --arg self "$SELF" --argjson labels "$labels" '
+        verdict=$(jq -c --arg self "$SELF" --arg ignored "$IGNORED" --argjson labels "$labels" '
           .data.repository.pullRequest as $p
           | ($p.commits.nodes[0].commit.statusCheckRollup.contexts // {nodes:[],pageInfo:{hasNextPage:false}}) as $roll
           | ($roll.nodes // []) as $ctx
           | ((($p.latestReviews.pageInfo.hasNextPage // false) or ($p.reviewThreads.pageInfo.hasNextPage // false) or ($roll.pageInfo.hasNextPage // false)) | not) as $complete
           | ($ctx
              | map(select(.__typename != "CheckRun" or ((.name | endswith($self)) | not)))
+             | map(select($ignored == "" or ((((if .__typename == "CheckRun" then .name else .context end) // "") | test($ignored)) | not)))
              | map(if .__typename == "CheckRun"
                    then (.status == "COMPLETED" and (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED"))
                    else (.state == "SUCCESS") end)) as $checks
