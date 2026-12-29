@@ -7,10 +7,17 @@ name: '✅ Merge Eligibility'
 # saved search over `label:ready-to-merge` is the dashboard. A person never applies or removes it.
 #
 # The rule (design journal 2026-10/sdlc-agent-orchestration, 2026-10-22, decision 2):
-#   open, not a draft, mergeable, no `hold`, every requested reviewer has submitted, no review is
-#   CHANGES_REQUESTED, every review thread is resolved or last answered by the PR author, and every
-#   check other than this workflow's own is green (success, neutral or skipped). Checks named by
-#   the `ignored-checks` input are left out: they inform, they never block.
+#   open, not a draft, mergeable, no `hold`, the review is in, no review is CHANGES_REQUESTED,
+#   every review thread is resolved or last answered by the PR author, and every check other than
+#   this workflow's own is green (success, neutral or skipped). Checks named by the
+#   `ignored-checks` input are left out: they inform, they never block.
+#
+#   The review is in when an automated reviewer (the `automated-reviewers` input) has submitted a
+#   review and no automated reviewer is still awaited; a person who was asked and has not answered
+#   does not hold it back. Without an automated review, every requested reviewer must have submitted.
+#   A review that only says no review was made (no Actions budget, a change too large) does not
+#   count, and a pull request that has only such a notice still waits for a review.
+#   The software factory's controller applies the same rule in `ReadyRule` and `ReviewNotice`.
 #
 # Callers invoke it on review, thread, PR and CI-completion events. The evaluation is idempotent:
 # the label only changes when the verdict differs from the label's presence, so the `labeled` /
@@ -33,6 +40,13 @@ on:
         required: false
         type: string
         default: '^security/snyk'
+      automated-reviewers:
+        description: >-
+          A regular expression (jq `test`) for the logins of the automated reviewers, as GraphQL names
+          them, without the `[bot]` suffix. One review from any of them, once answered, is enough.
+        required: false
+        type: string
+        default: '^(copilot-pull-request-reviewer|ems-software-factory-agent)$'
 
 jobs:
   evaluate:
@@ -60,6 +74,7 @@ jobs:
         # ("merge-eligibility / ✅ Evaluate merge eligibility"), so it is matched by suffix.
         SELF: '✅ Evaluate merge eligibility'
         IGNORED: ${{ inputs.ignored-checks }}
+        AUTOMATED: ${{ inputs.automated-reviewers }}
       run: |
         set -euo pipefail
         OWNER="${REPO%/*}"; NAME="${REPO#*/}"
@@ -71,17 +86,21 @@ jobs:
           query($owner:String!,$name:String!,$pr:Int!){
             repository(owner:$owner,name:$name){ pullRequest(number:$pr){
               state isDraft mergeable author{login}
-              reviewRequests(first:50){totalCount}
+              reviewRequests(first:100){pageInfo{hasNextPage} totalCount nodes{requestedReviewer{... on User{login} ... on Bot{login} ... on Mannequin{login}}}}
+              reviews(first:100){pageInfo{hasNextPage} nodes{author{login} body}}
               latestReviews: latestOpinionatedReviews(first:100){pageInfo{hasNextPage} nodes{state author{login}}}
               reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved comments(last:1){nodes{author{login}}}}}
               commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{
                 __typename ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}
             }}}')
-        verdict=$(jq -c --arg self "$SELF" --arg ignored "$IGNORED" --argjson labels "$labels" '
+        verdict=$(jq -c --arg self "$SELF" --arg ignored "$IGNORED" --arg automated "$AUTOMATED" --argjson labels "$labels" '
           .data.repository.pullRequest as $p
           | ($p.commits.nodes[0].commit.statusCheckRollup.contexts // {nodes:[],pageInfo:{hasNextPage:false}}) as $roll
           | ($roll.nodes // []) as $ctx
-          | ((($p.latestReviews.pageInfo.hasNextPage // false) or ($p.reviewThreads.pageInfo.hasNextPage // false) or ($roll.pageInfo.hasNextPage // false)) | not) as $complete
+          | ((($p.latestReviews.pageInfo.hasNextPage // false) or ($p.reviews.pageInfo.hasNextPage // false) or ($p.reviewRequests.pageInfo.hasNextPage // false) or ($p.reviewThreads.pageInfo.hasNextPage // false) or ($roll.pageInfo.hasNextPage // false)) | not) as $complete
+          | ($p.reviews.nodes | map(select((.author.login // "") | test($automated)))) as $by_automated
+          | ($by_automated | map(select((.body // "") | test("^\\s*(### ⚪ Not reviewed|The job was not started because|Copilot encountered an error|Copilot was unable to review)") | not)) | length > 0) as $automated_review
+          | ($p.reviewRequests.nodes | map(select((.requestedReviewer.login // "") | test($automated))) | length) as $awaited
           | ($ctx
              | map(select(.__typename != "CheckRun" or ((.name | endswith($self)) | not)))
              | map(select($ignored == "" or ((((if .__typename == "CheckRun" then .name else .context end) // "") | test($ignored)) | not)))
@@ -92,7 +111,8 @@ jobs:
               not_draft: ($p.isDraft | not),
               mergeable: ($p.mergeable == "MERGEABLE"),
               no_hold: (($labels | index("hold")) == null),
-              reviews_in: ($p.reviewRequests.totalCount == 0),
+              reviews_in: (if $automated_review then $awaited == 0
+                           else $p.reviewRequests.totalCount == 0 and ($by_automated | length) == 0 end),
               no_changes_requested: (($p.latestReviews.nodes | map(select(.state == "CHANGES_REQUESTED")) | length) == 0),
               threads_done: (($p.reviewThreads.nodes
                                | map(select(.isResolved | not))
